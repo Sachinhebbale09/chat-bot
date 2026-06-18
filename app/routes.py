@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import re
 from fastapi import APIRouter, HTTPException, Depends, Header, UploadFile, File
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, validator
 
 from rag.generator import generate_answer
 from rag.loader import SUPPORTED_EXTENSIONS
@@ -10,7 +11,13 @@ from utils.config import settings
 from utils.logger import logger
 
 router = APIRouter()
-kb_service = KnowledgeBaseService()
+_kb_service = None
+
+def get_kb_service():
+    global _kb_service
+    if _kb_service is None:
+        _kb_service = KnowledgeBaseService()
+    return _kb_service
 
 
 def verify_auth(x_api_key: str | None = Header(None)) -> None:
@@ -22,6 +29,19 @@ def verify_auth(x_api_key: str | None = Header(None)) -> None:
 
 class QueryRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=4000)
+    
+    @validator('query')
+    def sanitize_query(cls, v):
+        # Remove potentially dangerous characters
+        if not v or not v.strip():
+            raise ValueError("Query cannot be empty")
+        # Basic sanitization - remove null bytes and control characters
+        v = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', v)
+        # Trim whitespace
+        v = v.strip()
+        if len(v) < 1:
+            raise ValueError("Query cannot be empty after sanitization")
+        return v
 
 
 class QueryResponse(BaseModel):
@@ -39,7 +59,30 @@ class UploadResponse(BaseModel):
 
 @router.get("/health")
 def health_check() -> dict:
-    return kb_service.health()
+    """Health check endpoint with detailed status."""
+    try:
+        service = get_kb_service()
+        health = service.health()
+        
+        # Add additional health information
+        health.update({
+            "version": "1.0.0",
+            "status": "healthy" if health.get("status") != "degraded" else "degraded",
+            "timestamp": None  # Will be set by middleware
+        })
+        
+        return health
+    except Exception as e:
+        logger.error(f"Health check error: {e}")
+        return {
+            "status": "unhealthy",
+            "error": str(e),
+            "documents": 0,
+            "chunks": 0,
+            "embeddings": 0,
+            "version": "1.0.0",
+            "timestamp": None
+        }
 
 
 @router.post("/upload", response_model=UploadResponse, dependencies=[Depends(verify_auth)])
@@ -56,7 +99,7 @@ async def upload_document(file: UploadFile = File(...)) -> UploadResponse:
 
     try:
         content = await file.read()
-        result = kb_service.upload_document(file_name=file.filename, content=content)
+        result = get_kb_service().upload_document(file_name=file.filename, content=content)
         return UploadResponse(**result)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -65,15 +108,43 @@ async def upload_document(file: UploadFile = File(...)) -> UploadResponse:
         raise HTTPException(status_code=500, detail="Document upload failed.")
 
 
+@router.post("/upload/batch", dependencies=[Depends(verify_auth)])
+async def upload_documents_batch(files: list[UploadFile] = File(...)):
+    """Upload multiple documents at once."""
+    results = []
+    
+    for file in files:
+        if not file.filename:
+            results.append({"file_name": "unknown", "status": "error", "error": "File name is required."})
+            continue
+        
+        ext = "." + file.filename.rsplit(".", 1)[-1].lower() if "." in file.filename else ""
+        if ext not in SUPPORTED_EXTENSIONS:
+            results.append({"file_name": file.filename, "status": "error", "error": f"Unsupported file type. Allowed: {', '.join(SUPPORTED_EXTENSIONS)}"})
+            continue
+        
+        try:
+            content = await file.read()
+            result = get_kb_service().upload_document(file_name=file.filename, content=content)
+            results.append({"file_name": file.filename, "status": result.get("status", "indexed"), "chunks_created": result.get("chunks_created", 0)})
+        except ValueError as e:
+            results.append({"file_name": file.filename, "status": "error", "error": str(e)})
+        except Exception as e:
+            logger.exception("Upload failed for %s: %s", file.filename, e)
+            results.append({"file_name": file.filename, "status": "error", "error": "Document upload failed."})
+    
+    return {"results": results, "total": len(results), "successful": sum(1 for r in results if r.get("status") != "error")}
+
+
 @router.get("/documents", dependencies=[Depends(verify_auth)])
 def list_documents() -> list[dict]:
-    return kb_service.list_documents()
+    return get_kb_service().list_documents()
 
 
 @router.delete("/documents/{file_name}", dependencies=[Depends(verify_auth)])
 def delete_document(file_name: str) -> dict:
     try:
-        return kb_service.delete_document(file_name)
+        return get_kb_service().delete_document(file_name)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
@@ -84,7 +155,7 @@ def delete_document(file_name: str) -> dict:
 @router.post("/query", response_model=QueryResponse, dependencies=[Depends(verify_auth)])
 def query_knowledge_base(req: QueryRequest) -> QueryResponse:
     try:
-        result = generate_answer(service=kb_service, user_query=req.query.strip())
+        result = generate_answer(service=get_kb_service(), user_query=req.query.strip())
         return QueryResponse(
             answer=result["answer"],
             sources=result.get("sources", []),

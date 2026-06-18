@@ -14,7 +14,7 @@ from utils.logger import logger
 class KnowledgeBaseService:
     """
     Core service for document upload, indexing, and retrieval.
-    All data lives in Supabase — no local file storage.
+    All data lives in PostgreSQL — no local file storage.
     """
 
     def __init__(self) -> None:
@@ -50,10 +50,7 @@ class KnowledgeBaseService:
 
         existing = self._vector_store.get_indexed_documents()
         if file_name in existing:
-            if existing[file_name] == content_hash:
-                return {"status": "unchanged", "file_name": file_name, "title": "", "chunks_created": 0}
-            self._vector_store.remove_document(file_name)
-            logger.info("Replacing document: %s", file_name)
+            raise ValueError(f"File '{file_name}' already exists. Please delete it first or use a different filename.")
 
         document = parse_uploaded_file(file_name, content)
         chunks = chunk_document(document)

@@ -35,26 +35,31 @@ def _rerank(query: str, results: list[dict]) -> list[dict]:
     return sorted(results, key=score, reverse=True)
 
 
-def _diversify(results: list[dict], *, limit: int, max_per_source: int = 3) -> list[dict]:
-    selected: list[dict] = []
-    counts: dict[str, int] = {}
-
+def _diversify(results: list[dict], *, limit: int, max_per_source: int = 10) -> list[dict]:
+    """Use ONLY the best matching document to avoid mixing information."""
+    if not results:
+        return []
+    
+    # Group by source
+    source_chunks: dict[str, list[dict]] = {}
+    
     for item in results:
         source = item["source"]
-        if counts.get(source, 0) >= max_per_source:
-            continue
-        selected.append(item)
-        counts[source] = counts.get(source, 0) + 1
-        if len(selected) >= limit:
-            break
-
-    if len(selected) < limit:
-        for item in results:
-            if item not in selected:
-                selected.append(item)
-                if len(selected) >= limit:
-                    break
-
+        if source not in source_chunks:
+            source_chunks[source] = []
+        source_chunks[source].append(item)
+    
+    # Calculate average score per document
+    source_scores: dict[str, float] = {}
+    for source, chunks in source_chunks.items():
+        avg_score = sum(chunk["similarity"] for chunk in chunks) / len(chunks)
+        source_scores[source] = avg_score
+    
+    # Find the best document
+    best_source = max(source_scores.keys(), key=lambda x: source_scores[x])
+    
+    # Return ONLY chunks from the best document
+    selected = source_chunks[best_source][:limit]
     return selected
 
 
@@ -78,25 +83,62 @@ def _build_context(results: list[dict], *, max_chars: int) -> tuple[str, list[di
     return "\n\n---\n\n".join(parts).strip(), sources_used
 
 
+def _bm25_score(query: str, chunk_text: str) -> float:
+    """Simple BM25-like keyword matching score."""
+    query_keywords = _extract_keywords(query.lower())
+    chunk_keywords = _extract_keywords(chunk_text.lower())
+    
+    if not query_keywords:
+        return 0.0
+    
+    # Calculate keyword overlap
+    overlap = len(query_keywords & chunk_keywords)
+    
+    # Score based on overlap and coverage
+    score = overlap / len(query_keywords)
+    return score
+
+
 def retrieve_context(
     *,
     store: VectorStore,
     embedding_engine: EmbeddingEngine,
     query: str,
     top_k: int | None = None,
-    min_score: float = 0.15,
+    min_score: float = 0.05,
 ) -> tuple[str, list[dict]]:
-    k = top_k or settings.TOP_K
-    search_limit = k * 3
-
-    results = store.semantic_search(embedding_engine=embedding_engine, query=query, limit=search_limit)
-    if not results:
-        return "", []
-
-    filtered = [r for r in results if r["similarity"] >= min_score]
-    if filtered:
-        results = filtered
-
-    results = _rerank(query, results)
-    results = _diversify(results, limit=k, max_per_source=3)
-    return _build_context(results, max_chars=settings.MAX_CONTEXT_CHARS)
+    # Simple FAQ-style retrieval: Find document by title keywords, return all chunks
+    
+    query_lower = query.lower()
+    query_keywords = _extract_keywords(query_lower)
+    
+    all_docs = store.list_documents()
+    
+    # Find document with highest keyword match in title
+    best_doc = None
+    best_score = 0
+    
+    for doc in all_docs:
+        title_lower = doc.get("title", "").lower()
+        file_name_lower = doc.get("file_name", "").lower()
+        
+        # Check keywords in title and filename
+        title_keywords = _extract_keywords(title_lower + " " + file_name_lower)
+        
+        # Calculate match score
+        match_count = len(query_keywords & title_keywords)
+        match_score = match_count / len(query_keywords) if query_keywords else 0
+        
+        if match_score > best_score:
+            best_score = match_score
+            best_doc = doc
+    
+    # If found a matching document, get ALL its chunks
+    if best_doc and best_score > 0:
+        doc_chunks = store.get_chunks_by_document(best_doc["file_name"])
+        
+        if doc_chunks:
+            # Return ALL chunks (no limit) for complete answer
+            return _build_context(doc_chunks, max_chars=settings.MAX_CONTEXT_CHARS)
+    
+    return "", []

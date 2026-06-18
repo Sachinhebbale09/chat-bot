@@ -1,6 +1,6 @@
 -- ============================================================
--- Knowledge Base API — Supabase Database Setup
--- Run this in Supabase SQL Editor (Dashboard > SQL Editor)
+-- Knowledge Base API — PostgreSQL Database Setup
+-- Run this in PostgreSQL: psql -U postgres -d teamium_kb -f setup.sql
 -- ============================================================
 
 -- Enable pgvector extension
